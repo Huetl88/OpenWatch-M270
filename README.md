@@ -2,7 +2,7 @@
 
 **OpenWrt support for the WatchGuard Firebox M270 | OpenWrt-Unterstützung für die WatchGuard Firebox M270**
 
-Version: **v0.15** · Linux **6.12.122** · x86-64 · Experimental / Beta
+Version: **v0.15** · Linux **6.12.122** · x86-64 · Hardware-tested beta / Auf Hardware getestete Beta
 
 [Deutsch](#deutsch) | [English](#english)
 
@@ -22,7 +22,7 @@ Die Unterstützung besteht aus Kernel-Patches für den Intel-ixgbe- und den Marv
 | --- | --- |
 | Zielgerät | WatchGuard Firebox M270 |
 | Architektur | x86-64 |
-| Netzwerkcontroller | Intel X540, Linux-Treiber ixgbe |
+| Netzwerkcontroller | Intel SoC-Ethernet, Linux-Treiber ixgbe |
 | Switch | Marvell 88E6190, Linux-Treiber mv88e6xxx |
 | Externe Anschlüsse | 8 × Gigabit-Ethernet |
 | Interne CPU-Anbindung | 2 × 2,5 Gbit/s über Switch-Ports 9 und 10 |
@@ -45,7 +45,7 @@ Die Unterstützung besteht aus Kernel-Patches für den Intel-ixgbe- und den Marv
 
 Die Beschriftung an der Vorderseite beginnt mit **0**, während OpenWrt die Schnittstellen ab **1** nummeriert.
 
-| Beschriftung am Gerät | OpenWrt | Switch-Port | Vorgesehene Standardrolle |
+| Beschriftung am Gerät | OpenWrt | Switch-Port | Standardrolle |
 | --- | --- | --- | --- |
 | 0 | lan1 | 1 | WAN (DHCP-Client) |
 | 1 | lan2 | 2 | LAN / Management |
@@ -82,44 +82,25 @@ Sobald ein geprüftes Image im Bereich [Releases](https://github.com/Huetl88/Ope
 1. Das zur M270 passende x86-64-EXT4-EFI-Image herunterladen und dessen SHA-256-Prüfsumme vergleichen.
 2. Die bestehende Installation sichern. Das Image auf einen separaten USB-Datenträger schreiben. Achtung: Der gewählte Datenträger wird überschrieben!
 3. Die M270 im EFI-Modus vom USB-Datenträger starten. Die serielle Konsole für die Erstinstallation und Fehlerbehebung bereithalten.
-4. Einen PC mit Port **1** (`lan2`) verbinden. Für die vorgesehene Standardkonfiguration eine Adresse im Netz `192.168.1.0/24` wählen, z. B. `192.168.1.2/24`.
+4. Einen PC mit Port **1** (`lan2`) verbinden. Für die Standardkonfiguration eine Adresse im Netz `192.168.1.0/24` wählen, z. B. `192.168.1.2/24`.
 5. OpenWrt unter `http://192.168.1.1` aufrufen und ein sicheres Root-Passwort setzen. Alternativ das Passwort über die lokale Konsole mit `passwd` setzen.
-6. Erst anschließend Port **0** (`lan1`) mit dem WAN verbinden. Dieser ist als DHCP-Client mit der normalen OpenWrt-WAN-Firewallzone vorgesehen. WAN und LAN dürfen nicht dasselbe IP-Subnetz verwenden.
+6. Erst anschließend Port **0** (`lan1`) mit dem WAN verbinden. Dieser ist als DHCP-Client für die normale OpenWrt-WAN-Zone eingerichtet. WAN und LAN dürfen nicht dasselbe IP-Subnetz verwenden.
 
-Die öffentliche WAN/LAN-Startkonfiguration muss noch mit dem endgültigen Release-Image geprüft werden. Bis dahin das Gerät nur im isolierten Testnetz betreiben.
+Das direkt aus GitHub gebaute v0.15-Image wurde auf der M270 erfolgreich gebootet. LAN-Adresse, WAN-DHCP, Standardroute, DNS und Internetzugriff vom Router selbst wurden bestätigt. Der vollständige LAN-zu-WAN-NAT-, Firewall- und Portisolations-Funktionstest steht weiterhin aus. Das Image ist eine Beta für Testumgebungen.
 
 ### Selbst bauen
 
-Die getestete OpenWrt-Quellbasis und die Feed-Revisionen werden mit `openwrt/upstream.commit` und `openwrt/feeds.conf` festgehalten. Die folgende manuelle Build-Abfolge ist für den vollständigen Release-Quellstand vorgesehen; die abschließende Prüfung aller benötigten Moduloptionen und ein frischer Build mit anschließendem Boot-Test stehen noch aus.
+Die getestete OpenWrt-Quellbasis und Feed-Revisionen sind in `openwrt/upstream.commit` und `openwrt/feeds.conf` festgehalten. Das automatische Buildskript wurde erfolgreich aus einem frischen GitHub-Klon ausgeführt; das daraus erzeugte Image wurde auf der M270 gebootet.
 
 Voraussetzungen: Linux-Buildhost mit den üblichen OpenWrt-Buildabhängigkeiten, Git, ausreichend Speicherplatz und Internetzugang. Als normaler Benutzer (nicht root) bauen.
 
 Vom Stammverzeichnis dieses Repositorys aus:
 
 ```bash
-(
-    set -e
-    BUILD=../openwatch-openwrt-build
-
-    git clone --no-checkout https://github.com/openwrt/openwrt.git "$BUILD"
-    git -C "$BUILD" checkout --detach "$(cat openwrt/upstream.commit)"
-
-    cp openwrt/feeds.conf "$BUILD/feeds.conf"
-    (cd "$BUILD" && ./scripts/feeds update -a && ./scripts/feeds install -a)
-
-    cp -a openwrt/patches/6.12/*.patch "$BUILD/target/linux/x86/patches-6.12/"
-    cp -a openwrt/package/wg-m270 "$BUILD/package/kernel/"
-    mkdir -p "$BUILD/files"
-    cp -a openwrt/files/. "$BUILD/files/"
-    cp openwrt/config.seed "$BUILD/.config"
-
-    cd "$BUILD"
-    make defconfig
-    make -j"$(nproc)" V=s
-)
+./build-openwrt.sh
 ```
 
-Der Befehl setzt ein neues, noch nicht vorhandenes Buildverzeichnis voraus. Das erwartete EFI-Image befindet sich anschließend unter:
+Das Skript setzt ein neues, noch nicht vorhandenes Buildverzeichnis voraus; optional können `BUILD_DIR` und `JOBS` gesetzt werden. Das erzeugte EFI-Image befindet sich standardmäßig unter:
 
 ```text
 ../openwatch-openwrt-build/bin/targets/x86/64/
@@ -131,12 +112,19 @@ Die Kernel-Patchserie wurde bereits in einem separaten, frisch vorbereiteten Ker
 ### Repository-Struktur
 
 ```text
+build-openwrt.sh
 openwrt/
 ├── config.seed
 ├── upstream.commit
 ├── feeds.conf
 ├── files/
-│   ├── etc/init.d/m270
+│   ├── etc/
+│   │   ├── config/network
+│   │   ├── init.d/m270
+│   │   ├── modules.d/
+│   │   │   ├── 35-ixgbe
+│   │   │   └── 41-dsa-mv88e6xxx
+│   │   └── rc.d/S19m270
 │   └── usr/sbin/
 │       ├── m270-bond-setup
 │       └── m270-rps-setup
@@ -182,10 +170,10 @@ RPS verteilt die Verarbeitung im Linux-Netzwerkstack auf mehrere Kerne. Die hard
 - [x] Dual-CPU-Anbindung, getrennte MAC-Adressen und Lasttests durchgeführt.
 - [x] Kernel-Patchserie auf einem frisch vorbereiteten Kernelbaum verifiziert.
 - [x] RPS im Betrieb erprobt.
-- [ ] Vollständige öffentliche Build- und Boot-Anleitung einschließlich aller Moduloptionen abschließend verifizieren.
-- [ ] Automatischen Start mit RPS und öffentliche WAN/LAN-Standardkonfiguration mit dem finalen Image prüfen.
-- [ ] VLAN-, Bridge-, Portisolations- und Routing-Tests erweitern.
-- [ ] Geprüfte Release-Images und Prüfsummen bereitstellen.
+- [x] Automatischer Build aus einem frischen GitHub-Klon erfolgreich abgeschlossen.
+- [x] Boot des unabhängigen Images, Dual-Bonding, eigene MAC-Adressen, RPS, LAN-IP, WAN-DHCP sowie Internet und DNS am Router bestätigt.
+- [ ] VLAN-, Bridge-, Portisolations-, LAN-zu-WAN-NAT- und Firewall-Tests erweitern.
+- [ ] Binär-Release mit Prüfsummen und den erforderlichen korrespondierenden Quellen und Lizenzhinweisen bereitstellen.
 
 Das Projekt befindet sich im experimentellen Entwicklungsstadium. Nicht ungeprüft als produktive Firewall einsetzen. Unterstützung für andere WatchGuard-Modelle wird derzeit nicht zugesichert.
 
@@ -193,7 +181,7 @@ Das Projekt befindet sich im experimentellen Entwicklungsstadium. Nicht ungeprü
 
 Fehlerberichte, Hardware-Erfahrungen und Pull Requests sind willkommen. Bitte Kernelversion, Projektversion, betroffene Ports und relevante, anonymisierte Diagnosedaten angeben.
 
-Das Plattformmodul ist als GPL-2.0-only gekennzeichnet. Die Kernel-Patches beziehen sich auf den unter der GPLv2 veröffentlichten Linux-Kernel; bestehende Copyright- und Lizenzhinweise bleiben erhalten. Für die einbezogenen Komponenten gelten deren jeweilige Lizenzen. Die vollständigen Lizenzhinweise für das Repository sind vor Veröffentlichung zu ergänzen.
+Das Plattformmodul ist als GPL-2.0-only gekennzeichnet. Die Kernel-Patches beziehen sich auf den unter der GPLv2 veröffentlichten Linux-Kernel; bestehende Copyright- und Lizenzhinweise bleiben erhalten. Für die einbezogenen Komponenten gelten deren jeweilige Lizenzen. Die GPLv2-Lizenz für den eigenen Projektcode steht in [LICENSE](LICENSE). Hinweise zu verwendeten Referenzen und Drittanbieter-Lizenzen stehen in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 OpenWatch-M270 ist ein unabhängiges Projekt und steht in keiner offiziellen Verbindung zu WatchGuard oder dem OpenWrt-Projekt. Produkt- und Markennamen dienen ausschließlich der Identifikation der kompatiblen Hardware und Software.
 
@@ -213,7 +201,7 @@ Support consists of kernel patches for the Intel ixgbe and Marvell mv88e6xxx dri
 | --- | --- |
 | Target device | WatchGuard Firebox M270 |
 | Architecture | x86-64 |
-| Network controller | Intel X540, Linux ixgbe driver |
+| Network controller | Intel SoC Ethernet, Linux ixgbe driver |
 | Switch | Marvell 88E6190, Linux mv88e6xxx driver |
 | External ports | 8 × Gigabit Ethernet |
 | Internal CPU connectivity | 2 × 2.5 Gbit/s via switch ports 9 and 10 |
@@ -236,7 +224,7 @@ Support consists of kernel patches for the Intel ixgbe and Marvell mv88e6xxx dri
 
 The physical front-panel labels start at **0**, whereas OpenWrt interface numbering starts at **1**.
 
-| Physical label | OpenWrt | Switch port | Intended default role |
+| Physical label | OpenWrt | Switch port | Default role |
 | --- | --- | --- | --- |
 | 0 | lan1 | 1 | WAN (DHCP client) |
 | 1 | lan2 | 2 | LAN / management |
@@ -273,44 +261,25 @@ Once a validated image is available in [Releases](https://github.com/Huetl88/Ope
 1. Download the appropriate x86-64 EXT4 EFI image and verify its SHA-256 checksum.
 2. Back up the existing installation. Write the image to a separate USB drive. Warning: the selected storage device will be overwritten!
 3. Boot the M270 from USB in EFI mode. Keep a serial console available for initial setup and troubleshooting.
-4. Connect a PC to physical port **1** (`lan2`). For the intended default configuration, assign the PC an address in `192.168.1.0/24`, e.g. `192.168.1.2/24`.
+4. Connect a PC to physical port **1** (`lan2`). For the default configuration, assign the PC an address in `192.168.1.0/24`, e.g. `192.168.1.2/24`.
 5. Open `http://192.168.1.1` and set a strong root password. Alternatively, use `passwd` from the local console.
-6. Only then connect physical port **0** (`lan1`) to the WAN. It is intended to operate as a DHCP client in the standard OpenWrt WAN firewall zone. WAN and LAN must use different IP subnets.
+6. Only then connect physical port **0** (`lan1`) to the WAN. It is configured as a DHCP client for the standard OpenWrt WAN zone. WAN and LAN must use different IP subnets.
 
-The public WAN/LAN startup configuration still needs validation with the final release image. Until then, operate the device only in an isolated test network.
+The v0.15 image built directly from GitHub was successfully booted on the M270. LAN address, WAN DHCP, default route, DNS, and Internet connectivity from the router itself were confirmed. Full LAN-to-WAN NAT, firewall, and traffic-based port-isolation testing remains pending. This is a beta image for test environments.
 
 ### Building from source
 
-The tested OpenWrt source revision and feed revisions are recorded in `openwrt/upstream.commit` and `openwrt/feeds.conf`. The manual procedure below is intended for the complete release source tree; final verification of all required module options and a fresh build followed by a boot test are still pending.
+The tested OpenWrt source and feed revisions are recorded in `openwrt/upstream.commit` and `openwrt/feeds.conf`. The automated build script was successfully run from a fresh GitHub clone, and the resulting image was booted on the M270.
 
 Requirements: a Linux build host with the usual OpenWrt build dependencies, Git, sufficient storage space and Internet access. Build as an unprivileged user, not root.
 
 Run from the root of this repository:
 
 ```bash
-(
-    set -e
-    BUILD=../openwatch-openwrt-build
-
-    git clone --no-checkout https://github.com/openwrt/openwrt.git "$BUILD"
-    git -C "$BUILD" checkout --detach "$(cat openwrt/upstream.commit)"
-
-    cp openwrt/feeds.conf "$BUILD/feeds.conf"
-    (cd "$BUILD" && ./scripts/feeds update -a && ./scripts/feeds install -a)
-
-    cp -a openwrt/patches/6.12/*.patch "$BUILD/target/linux/x86/patches-6.12/"
-    cp -a openwrt/package/wg-m270 "$BUILD/package/kernel/"
-    mkdir -p "$BUILD/files"
-    cp -a openwrt/files/. "$BUILD/files/"
-    cp openwrt/config.seed "$BUILD/.config"
-
-    cd "$BUILD"
-    make defconfig
-    make -j"$(nproc)" V=s
-)
+./build-openwrt.sh
 ```
 
-This procedure requires a new build directory that does not already exist. The expected EFI image is:
+The script requires a new build directory that does not already exist; `BUILD_DIR` and `JOBS` can optionally be set. By default, the resulting EFI image is:
 
 ```text
 ../openwatch-openwrt-build/bin/targets/x86/64/
@@ -322,12 +291,19 @@ The kernel patch series has already been applied to a separate, freshly prepared
 ### Repository layout
 
 ```text
+build-openwrt.sh
 openwrt/
 ├── config.seed
 ├── upstream.commit
 ├── feeds.conf
 ├── files/
-│   ├── etc/init.d/m270
+│   ├── etc/
+│   │   ├── config/network
+│   │   ├── init.d/m270
+│   │   ├── modules.d/
+│   │   │   ├── 35-ixgbe
+│   │   │   └── 41-dsa-mv88e6xxx
+│   │   └── rc.d/S19m270
 │   └── usr/sbin/
 │       ├── m270-bond-setup
 │       └── m270-rps-setup
@@ -373,10 +349,10 @@ RPS distributes processing in the Linux networking stack across multiple cores. 
 - [x] Tested dual CPU connectivity, separate MAC addresses and network load.
 - [x] Verified the kernel patch series against a freshly prepared kernel tree.
 - [x] Tested RPS on running hardware.
-- [ ] Finalize and verify the public build and boot instructions, including all required module options.
-- [ ] Validate automatic RPS startup and the public WAN/LAN defaults using the final image.
-- [ ] Extend VLAN, bridge, port isolation and routing tests.
-- [ ] Provide validated release images and checksums.
+- [x] Successfully completed the automated build from a fresh GitHub clone.
+- [x] Booted the independently built image; verified dual bonding, unique per-port MAC addresses, RPS, LAN IP, WAN DHCP, router Internet access, and DNS.
+- [ ] Extend VLAN, bridge, port isolation, LAN-to-WAN NAT, and firewall tests.
+- [ ] Publish binary release assets with checksums and the required corresponding sources and licensing notices.
 
 This project is at an experimental stage. Do not deploy it as a production firewall without independent validation. Support for other WatchGuard models is not currently guaranteed.
 
@@ -384,6 +360,6 @@ This project is at an experimental stage. Do not deploy it as a production firew
 
 Bug reports, hardware testing feedback and pull requests are welcome. Please include the kernel version, project version, affected ports and relevant sanitized diagnostic data.
 
-The platform module is marked GPL-2.0-only. Kernel patches target the GPLv2-licensed Linux kernel; existing copyright and license notices are retained. Individual components remain subject to their respective licenses. Complete repository licensing notices must be added before publication.
+The platform module is marked GPL-2.0-only. Kernel patches target the GPLv2-licensed Linux kernel; existing copyright and license notices are retained. Individual components remain subject to their respective licenses. The GPLv2 license for the project’s own code is in [LICENSE](LICENSE). Reference acknowledgements and third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 OpenWatch-M270 is an independent project and is not officially affiliated with WatchGuard or the OpenWrt project. Product and brand names are used solely to identify compatible hardware and software.
