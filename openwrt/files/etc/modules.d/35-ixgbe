@@ -1,0 +1,1 @@
+ixgbe m270_debug=1 m270_mdio_profile=1 m270_fast_mdio=1 m270_phy_acquire_us=50 m270_phy_release_us=50 m270_mng_acquire_us=50 m270_mng_release_us=50 m270_hic_poll_us=50

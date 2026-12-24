@@ -1,0 +1,18 @@
+#!/bin/sh
+
+mask="${M270_RPS_CPUS:-$(awk -F, '{
+    for (i=1; i<=NF; i++) {
+        n=split($i,a,"-")
+        for (c=a[1]; c<=(n==2?a[2]:a[1]); c++)
+            m+=2^c
+    }
+    printf "%x\n",m
+}' /sys/devices/system/cpu/online)}"
+
+for n in 1 2 3 4 5 6 7 8; do
+    p="/sys/class/net/lan$n/queues/rx-0/rps_cpus"
+    [ -w "$p" ] || continue
+    echo "$mask" > "$p" || echo "M270: RPS failed on lan$n" >&2
+done
+
+echo "M270: RPS CPU mask $mask"

@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+
+START=19
+
+start() {
+    if [ ! -d /sys/module/wg_m270 ]; then
+        ip link set eth0 up || return 1
+        ip link set eth1 up || return 1
+
+        insmod /lib/modules/$(uname -r)/wg_m270.ko \
+            m270_debug=1 cpu_port=9 cpu_netdev=eth0 \
+            dual_cpu=1 || return 1
+    fi
+
+    /usr/sbin/m270-bond-setup || return 1
+    /usr/sbin/m270-rps-setup || true
+}

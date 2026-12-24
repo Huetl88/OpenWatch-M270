@@ -1,0 +1,16 @@
+*.img
+*.img.gz
+*.ko
+*.apk
+*.ipk
+*.log
+*.tar.gz
+*.key
+*.pem
+.env
+.config
+build_dir/
+staging_dir/
+dl/
+releases/
+private/

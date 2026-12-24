@@ -1,0 +1,66 @@
+--- a/drivers/net/dsa/mv88e6xxx/chip.c
++++ b/drivers/net/dsa/mv88e6xxx/chip.c
+@@ -4372,6 +4372,37 @@
+ 	return 0;
+ }
+ 
++/* M270: assign predictable user-port MACs before DSA creates netdevs.
++ * Start with the permanent primary CPU MAC, incrementing only its last
++ * octet. This is intentionally a per-board policy, not an EEPROM write.
++ */
++static void mv88e6xxx_m270_setup_port_macs(struct dsa_switch *ds)
++{
++	struct mv88e6xxx_chip *chip = ds->priv;
++	const struct dsa_mv88e6xxx_pdata *pdata = chip->dev->platform_data;
++	struct dsa_port *dp;
++	const u8 *base;
++
++	if (!mv88e6xxx_m270_freebsd_enabled(chip) || !pdata || !pdata->netdev)
++		return;
++
++	base = pdata->netdev->perm_addr;
++	if (!is_valid_ether_addr(base)) {
++		dev_warn(chip->dev, "M270-MAC: invalid permanent CPU MAC; using DSA defaults\n");
++		return;
++	}
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (dp->index < 1 || dp->index > 8 || dp->dn ||
++		    !is_zero_ether_addr(dp->mac))
++			continue;
++
++		ether_addr_copy(dp->mac, base);
++		dp->mac[ETH_ALEN - 1] += dp->index;
++		dev_info(chip->dev, "M270-MAC: port %d %pM\n", dp->index, dp->mac);
++	}
++}
++
+ static int mv88e6xxx_setup(struct dsa_switch *ds)
+ {
+ 	struct mv88e6xxx_chip *chip = ds->priv;
+@@ -4385,6 +4416,7 @@
+ 
+ 	chip->ds = ds;
+ 	ds->user_mii_bus = mv88e6xxx_default_mdio_bus(chip);
++	mv88e6xxx_m270_setup_port_macs(ds);
+ 
+ 	/* Since virtual bridges are mapped in the PVT, the number we support
+ 	 * depends on the physical switch topology. We need to let DSA figure
+@@ -8200,7 +8232,7 @@
+ 	cpu_dest_err = mv88e6xxx_m270_read_cpu_dest(chip, &cpu_dest);
+ 
+ 	mv88e6xxx_lag_build_masks(ds, expected, &hash);
+-	n += sysfs_emit_at(buf, n, "version=0.14b mode=%s dual=%d ready=%d faulted=%d tag_protocol=%d\n",
++	n += sysfs_emit_at(buf, n, "version=0.15 mode=%s dual=%d ready=%d faulted=%d tag_protocol=%d\n",
+ 			   m270_rx_names[chip->m270_rx_mode],
+ 			   mv88e6xxx_m270_dual_cpu(chip), !!lag,
+ 			   chip->m270_diag_faulted, chip->tag_protocol);
+@@ -8591,7 +8623,7 @@
+ 			dev_warn(dev, "M270-DIAG: sysfs registration failed: %d\n", err);
+ 		else {
+ 			chip->m270_diag_registered = true;
+-			dev_info(dev, "M270-DIAG: v0.14b ready (rx_mode=auto)\n");
++			dev_info(dev, "M270-DIAG: v0.15 ready (rx_mode=auto)\n");
+ 		}
+ 	}
+ 

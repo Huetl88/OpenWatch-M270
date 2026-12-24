@@ -1,0 +1,384 @@
+--- a/drivers/net/dsa/mv88e6xxx/chip.c
++++ b/drivers/net/dsa/mv88e6xxx/chip.c
+@@ -1579,6 +1579,44 @@
+ 	return 0;
+ }
+ 
++/*
++ * M270 v0.14a laboratory mode: two local CPU conduits.  The platform
++ * explicitly supplies both devices.  Do not enable this on other boards.
++ * Bridge offload is excluded until CPU LAG FDB/MDB/VTU support is complete.
++ */
++static bool mv88e6xxx_m270_dual_cpu(struct mv88e6xxx_chip *chip)
++{
++	const struct dsa_mv88e6xxx_pdata *pdata = chip->dev->platform_data;
++
++	return mv88e6xxx_m270_freebsd_enabled(chip) && pdata &&
++	       pdata->cd.netdev[9] && pdata->cd.netdev[10] &&
++	       pdata->cd.port_names[9] && pdata->cd.port_names[10] &&
++	       !strcmp(pdata->cd.port_names[9], "cpu") &&
++	       !strcmp(pdata->cd.port_names[10], "cpu");
++}
++
++/* Caller holds reg_lock; the topology is stable under RTNL at runtime. */
++static u16 mv88e6xxx_m270_conduit_mask(struct dsa_switch *ds,
++				     struct net_device *conduit)
++{
++	struct dsa_port *cpu;
++	u16 mask = 0;
++
++	if (!conduit)
++		return 0;
++
++	dsa_switch_for_each_cpu_port(cpu, ds) {
++		if (netif_is_lag_master(conduit)) {
++			if (cpu->lag && cpu->lag->dev == conduit)
++				mask |= BIT(cpu->index);
++		} else if (cpu->conduit == conduit) {
++			mask |= BIT(cpu->index);
++		}
++	}
++
++	return mask;
++}
++
+ /* Mask of the local ports allowed to receive frames from a given fabric port */
+ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
+ {
+@@ -1619,6 +1657,21 @@
+ 	/* Prevent frames from unknown switch or virtual bridge */
+ 	if (!found)
+ 		return 0;
++
++	/* Experimental M270: never forward between the two CPU ports.
++	 * Standalone users may only egress toward their assigned conduit.
++	 * Hardware bridging is not available in this mode.
++	 */
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		if (dev != ds->index)
++			return 0;
++		if (dsa_port_is_cpu(dp))
++			return dsa_user_ports(ds);
++		if (dsa_port_is_user(dp))
++			return mv88e6xxx_m270_conduit_mask(ds,
++							  dsa_port_to_conduit(dp));
++		return 0;
++	}
+ 
+ 	/* Frames from DSA links and CPU ports can egress any local port */
+ 	if (dp->type == DSA_PORT_TYPE_CPU || dp->type == DSA_PORT_TYPE_DSA)
+@@ -3148,6 +3201,11 @@
+ 	struct mv88e6xxx_chip *chip = ds->priv;
+ 	int err;
+ 
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		NL_SET_ERR_MSG_MOD(extack, "M270 dual CPU: software bridging only");
++		return -EOPNOTSUPP;
++	}
++
+ 	mv88e6xxx_reg_lock(chip);
+ 
+ 	err = mv88e6xxx_bridge_map(chip, bridge);
+@@ -3439,6 +3497,12 @@
+ 		if (err)
+ 			return err;
+ 	}
++
++	/* The 88E6190 has one global management destination.  Port 9
++	 * remains the management/trap path even in the experimental LAG.
++	 */
++	if (mv88e6xxx_m270_dual_cpu(chip) && port == 10)
++		return 0;
+ 
+ 	if (port == upstream_port) {
+ 		if (chip->info->ops->set_cpu_port) {
+@@ -4141,9 +4205,11 @@
+ 	    !chip->info->ops->phy_read_c45)
+ 		return -EOPNOTSUPP;
+ 
+-	/* The platform driver supplies one CPU port and one unused port. */
++	/* The default is one CPU port and one unused port. */
+ 	if (!((dsa_is_cpu_port(ds, 9) && dsa_is_unused_port(ds, 10)) ||
+-	      (dsa_is_cpu_port(ds, 10) && dsa_is_unused_port(ds, 9))))
++	      (dsa_is_cpu_port(ds, 10) && dsa_is_unused_port(ds, 9)) ||
++	      (mv88e6xxx_m270_dual_cpu(chip) &&
++	       dsa_is_cpu_port(ds, 9) && dsa_is_cpu_port(ds, 10))))
+ 		return -EINVAL;
+ 
+ 	/* Verify both factory modes before touching either lane. */
+@@ -7276,6 +7342,8 @@
+ 	return err;
+ }
+ 
++static void mv88e6xxx_m270_lag_quiesce(struct dsa_switch *ds);
++
+ static int mv88e6xxx_port_lag_change(struct dsa_switch *ds, int port)
+ {
+ 	struct mv88e6xxx_chip *chip = ds->priv;
+@@ -7283,8 +7351,109 @@
+ 
+ 	mv88e6xxx_reg_lock(chip);
+ 	err = mv88e6xxx_lag_sync_masks(ds);
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		if (err)
++			mv88e6xxx_m270_lag_quiesce(ds);
++		else if (m270_debug)
++			dev_info(chip->dev, "M270-LAG: CPU p%d tx_enabled=%d\n",
++				 port, dsa_to_port(ds, port)->lag_tx_enabled);
++	}
+ 	mv88e6xxx_reg_unlock(chip);
+ 	return err;
++}
++
++/*
++ * Conduit changes are called before DSA updates dp->cpu_dp, so use the
++ * supplied new conduit instead of reading the old affinity.
++ */
++static int mv88e6xxx_m270_change_conduit(struct dsa_switch *ds, int port,
++				       struct net_device *conduit,
++				       struct netlink_ext_ack *extack)
++{
++	struct mv88e6xxx_chip *chip = ds->priv;
++	u16 mask;
++	int err;
++
++	if (!dsa_is_user_port(ds, port))
++		return -EOPNOTSUPP;
++
++	mask = mv88e6xxx_m270_conduit_mask(ds, conduit);
++	if (!mask) {
++		NL_SET_ERR_MSG_MOD(extack, "M270: invalid CPU conduit");
++		return -EINVAL;
++	}
++
++	mv88e6xxx_reg_lock(chip);
++	err = mv88e6xxx_port_set_vlan_map(chip, port, mask);
++	if (err)
++		mv88e6xxx_m270_lag_quiesce(ds);
++	mv88e6xxx_reg_unlock(chip);
++
++	if (!err && m270_debug)
++		dev_info(chip->dev, "M270-LAG: p%d conduit=%s map=0x%03x\n",
++			 port, conduit->name, mask);
++	return err;
++}
++
++/* A second member joins/leaves without migrating the users of the LAG.
++ * Refresh their port maps explicitly while the DSA lag membership is valid.
++ */
++static int mv88e6xxx_m270_sync_lag_ports(struct dsa_switch *ds,
++				       struct net_device *lag_dev)
++{
++	struct mv88e6xxx_chip *chip = ds->priv;
++	struct dsa_port *dp;
++	u16 mask = mv88e6xxx_m270_conduit_mask(ds, lag_dev);
++	int err;
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (!dp->cpu_port_in_lag ||
++		    dsa_port_to_conduit(dp) != lag_dev)
++			continue;
++
++		err = mv88e6xxx_port_set_vlan_map(chip, dp->index, mask);
++		if (err)
++			return err;
++
++		if (m270_debug)
++			dev_info(chip->dev,
++				 "M270-LAG: p%d refreshed map=0x%03x\n",
++				 dp->index, mask);
++	}
++
++	return 0;
++}
++
++/* A failed hardware update can leave partially changed trunk registers.
++ * Block user egress if MDIO is still functional; require a clean reboot.
++ */
++static void mv88e6xxx_m270_lag_quiesce(struct dsa_switch *ds)
++{
++	struct mv88e6xxx_chip *chip = ds->priv;
++	struct dsa_port *dp;
++
++	dev_err(chip->dev, "M270-LAG: incomplete hardware update; quiescing users; reboot required\n");
++	dsa_switch_for_each_user_port(dp, ds) {
++		int err_map, err_state;
++
++		err_map = mv88e6xxx_port_set_vlan_map(chip, dp->index, 0);
++		err_state = mv88e6xxx_port_set_state(chip, dp->index,
++						    BR_STATE_DISABLED);
++		if (err_map || err_state)
++			dev_err(chip->dev, "M270-LAG: could not quiesce p%d map=%d state=%d\n",
++				dp->index, err_map, err_state);
++	}
++}
++
++static int mv88e6xxx_m270_lag_fdb_unsupported(struct dsa_switch *ds,
++					    struct dsa_lag lag,
++					    const unsigned char *addr,
++					    u16 vid, struct dsa_db db)
++{
++	/* A deliberate guard against a NULL callback from DSA host events.
++	 * Standalone traffic uses port masks with MapDA disabled.
++	 */
++	return -EOPNOTSUPP;
+ }
+ 
+ static int mv88e6xxx_port_lag_join(struct dsa_switch *ds, int port,
+@@ -7293,7 +7462,21 @@
+ 				   struct netlink_ext_ack *extack)
+ {
+ 	struct mv88e6xxx_chip *chip = ds->priv;
++	struct dsa_port *cpu;
+ 	int err, id;
++
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		/* Only a single CPU LAG is supported by this test mode. */
++		if (!dsa_is_cpu_port(ds, port))
++			return -EOPNOTSUPP;
++
++		dsa_switch_for_each_cpu_port(cpu, ds) {
++			if (cpu->lag && cpu->lag->dev != lag.dev) {
++				NL_SET_ERR_MSG_MOD(extack, "M270: only one CPU LAG supported");
++				return -EOPNOTSUPP;
++			}
++		}
++	}
+ 
+ 	if (!mv88e6xxx_lag_can_offload(ds, lag, info, extack))
+ 		return -EOPNOTSUPP;
+@@ -7310,6 +7493,31 @@
+ 	err = mv88e6xxx_lag_sync_masks_map(ds, lag);
+ 	if (err)
+ 		goto err_clear_trunk;
++
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		u16 ctl1, expected;
++
++		err = mv88e6xxx_port_read(chip, port, MV88E6XXX_PORT_CTL1,
++					  &ctl1);
++		if (err)
++			goto err_clear_trunk;
++
++		expected = MV88E6XXX_PORT_CTL1_TRUNK_PORT |
++			   (id << MV88E6XXX_PORT_CTL1_TRUNK_ID_SHIFT);
++		if ((ctl1 & (MV88E6XXX_PORT_CTL1_TRUNK_PORT |
++			     MV88E6XXX_PORT_CTL1_TRUNK_ID_MASK)) != expected) {
++			err = -EIO;
++			goto err_clear_trunk;
++		}
++
++		err = mv88e6xxx_m270_sync_lag_ports(ds, lag.dev);
++		if (err)
++			goto err_clear_trunk;
++
++		dev_info(chip->dev, "M270-LAG: CPU p%d joined hardware trunk %d ctl1=0x%04x map=0x%03x\n",
++			 port, id, ctl1,
++			 mv88e6xxx_m270_conduit_mask(ds, lag.dev));
++	}
+ 
+ 	mv88e6xxx_reg_unlock(chip);
+ 	return 0;
+@@ -7317,6 +7525,8 @@
+ err_clear_trunk:
+ 	mv88e6xxx_port_set_trunk(chip, port, false, 0);
+ err_unlock:
++	if (mv88e6xxx_m270_dual_cpu(chip))
++		mv88e6xxx_m270_lag_quiesce(ds);
+ 	mv88e6xxx_reg_unlock(chip);
+ 	return err;
+ }
+@@ -7328,8 +7538,19 @@
+ 	int err_sync, err_trunk;
+ 
+ 	mv88e6xxx_reg_lock(chip);
+-	err_sync = mv88e6xxx_lag_sync_masks_map(ds, lag);
++	/* Remove the old member from user maps before it loses trunking. */
++	err_sync = mv88e6xxx_m270_dual_cpu(chip) ?
++		   mv88e6xxx_m270_sync_lag_ports(ds, lag.dev) : 0;
++	if (!err_sync)
++		err_sync = mv88e6xxx_lag_sync_masks_map(ds, lag);
+ 	err_trunk = mv88e6xxx_port_set_trunk(chip, port, false, 0);
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		if (err_sync || err_trunk)
++			mv88e6xxx_m270_lag_quiesce(ds);
++		else
++			dev_info(chip->dev, "M270-LAG: CPU p%d left hardware trunk %d\n",
++				 port, lag.id - 1);
++	}
+ 	mv88e6xxx_reg_unlock(chip);
+ 	return err_sync ? : err_trunk;
+ }
+@@ -7468,6 +7689,19 @@
+ 	ds->priv = chip;
+ 	ds->dev = dev;
+ 	ds->ops = &mv88e6xxx_switch_ops;
++	if (mv88e6xxx_m270_dual_cpu(chip)) {
++		struct dsa_switch_ops *ops;
++
++		ops = devm_kmemdup(dev, ds->ops, sizeof(*ops), GFP_KERNEL);
++		if (!ops)
++			return -ENOMEM;
++
++		ops->port_change_conduit = mv88e6xxx_m270_change_conduit;
++		ops->lag_fdb_add = mv88e6xxx_m270_lag_fdb_unsupported;
++		ops->lag_fdb_del = mv88e6xxx_m270_lag_fdb_unsupported;
++		ds->ops = ops;
++		dev_info(dev, "M270-LAG: experimental dual CPU topology; no bridge offload\n");
++	}
+ 	ds->phylink_mac_ops = &mv88e6xxx_phylink_mac_ops;
+ 	ds->ageing_time_min = chip->info->age_time_coeff;
+ 	ds->ageing_time_max = chip->info->age_time_coeff * U8_MAX;
+@@ -7599,9 +7833,12 @@
+ 		for (port = 0; port < DSA_MAX_PORTS; port++) {
+ 			if (!(pdata->enabled_ports & (1 << port)))
+ 				continue;
+-			if (strcmp(pdata->cd.port_names[port], "cpu"))
++			if (!pdata->cd.port_names[port] ||
++			    strcmp(pdata->cd.port_names[port], "cpu"))
+ 				continue;
+-			pdata->cd.netdev[port] = &pdata->netdev->dev;
++			/* Respect explicit CPU-to-netdev platform mappings. */
++			if (!pdata->cd.netdev[port])
++				pdata->cd.netdev[port] = &pdata->netdev->dev;
+ 			break;
+ 		}
+ 	}
+@@ -7637,6 +7874,17 @@
+ 		err = M270_TIMED(dev, mv88e6xxx_detect(chip));
+ 		if (err)
+ 			goto out;
++	}
++
++	/* Do not allow the experimental dual topology without the board
++	 * specific setup and forwarding restrictions.
++	 */
++	if (pdata && pdata->netdev_borrowed &&
++	    pdata->cd.netdev[9] && pdata->cd.netdev[10] &&
++	    !mv88e6xxx_m270_dual_cpu(chip)) {
++		dev_err(dev, "M270-LAG: dual CPU requires M270 SerDes support\n");
++		err = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	if (chip->info->edsa_support == MV88E6XXX_EDSA_SUPPORTED)
+@@ -7735,7 +7983,7 @@
+ out_phy:
+ 	mv88e6xxx_phy_destroy(chip);
+ out:
+-	if (pdata)
++	if (pdata && !pdata->netdev_borrowed)
+ 		dev_put(pdata->netdev);
+ 
+ 	if (m270_debug)
+--- a/include/linux/platform_data/mv88e6xxx.h
++++ b/include/linux/platform_data/mv88e6xxx.h
+@@ -14,6 +14,8 @@
+ 	struct net_device *netdev;
+ 	u32 eeprom_len;
+ 	int irq;
++	/* Platform retains ownership of its netdev reference. */
++	bool netdev_borrowed;
+ };
+ 
+ #endif
